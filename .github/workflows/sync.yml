@@ -2,8 +2,13 @@ name: サイネージ画像の更新
 
 on:
   schedule:
-    - cron: "17 */3 * * *"   # 3時間ごと（UTC）
+    - cron: "3-58/5 * * * *"  # 5分ごとに確認（変わっていなければ何もしない）
   workflow_dispatch:          # Actions 画面の「Run workflow」で今すぐ実行
+    inputs:
+      force:
+        description: "全部 Dropbox から取り直す"
+        type: boolean
+        default: false
   push:
     paths:
       - folders.json          # フォルダのリンクを変えたらすぐ実行
@@ -20,19 +25,29 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install pillow requests
-      - run: python sync.py
-      - uses: actions/upload-pages-artifact@v3
+      - id: sync
+        run: python sync.py
+        env:
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          FORCE: ${{ github.event.inputs.force }}
+      - if: steps.sync.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
