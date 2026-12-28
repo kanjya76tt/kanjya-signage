@@ -136,7 +136,7 @@ def download_zip(url: str) -> zipfile.ZipFile:
     return zipfile.ZipFile(io.BytesIO(data))
 
 
-def convert(raw: bytes, dest: Path):
+def convert(raw: bytes, dest: Path, max_side: int = MAX_SIDE):
     with Image.open(io.BytesIO(raw)) as im:
         im = ImageOps.exif_transpose(im)
         if im.mode not in ("RGB", "L"):
@@ -146,18 +146,18 @@ def convert(raw: bytes, dest: Path):
             im = bg
         elif im.mode == "L":
             im = im.convert("RGB")
-        im.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+        im.thumbnail((max_side, max_side), Image.LANCZOS)
         im.save(dest, "JPEG", quality=JPEG_QUALITY, optimize=False)
 
 
-def build_from_dropbox(fid: str, url: str, out: Path) -> int:
+def build_from_dropbox(fid: str, url: str, out: Path, max_side: int = MAX_SIDE) -> int:
     z = download_zip(url)
     files = sorted((n for n in z.namelist() if not n.endswith("/") and is_image(n)), key=natural_key)
     out.mkdir(parents=True)
     n = 0
     for name in files:
         try:
-            convert(z.read(name), out / f"{n + 1:03d}.jpg")
+            convert(z.read(name), out / f"{n + 1:03d}.jpg", max_side)
             n += 1
         except Exception as e:  # 壊れた画像は飛ばす
             print(f"[{fid}] 読めない画像を飛ばしました: {name} ({e})")
@@ -187,6 +187,15 @@ def load_prev_state(base: str) -> dict:
 
 
 # ---------------------------------------------------------------- 本体
+def max_side_of(entry) -> int:
+    """folders.json の "max_side"（長辺の最大px）。書いていなければ 2048。"""
+    try:
+        v = int(entry.get("max_side", MAX_SIDE))
+    except (TypeError, ValueError):
+        v = MAX_SIDE
+    return max(64, min(MAX_SIDE, v))
+
+
 def main():
     folders = json.loads((ROOT / "folders.json").read_text(encoding="utf-8"))
     event = os.environ.get("GITHUB_EVENT_NAME", "")
@@ -211,14 +220,16 @@ def main():
             return
 
     # ---- どのフォルダが変わったか調べる
-    plan = []   # (fid, name, url, sig, changed)
+    plan = []   # (fid, name, url, url_key, sig, changed)
+    sides = {str(e["id"]).strip(): max_side_of(e) for e in folders}
     any_change = force or sorted(prev_folders) != sorted(str(e["id"]).strip() for e in folders)
     for entry in folders:
         fid = str(entry["id"]).strip()
         url = str(entry.get("url", "")).strip()
         name = entry.get("name", "")
         old = prev_folders.get(fid, {})
-        url_key = sha(clean_link(url)) if url else ""
+        side = max_side_of(entry)
+        url_key = sha(clean_link(url) + ("" if side == MAX_SIDE else f"#max{side}")) if url else ""
         if not url:
             changed = old.get("count", 0) != 0 or old.get("url") != ""
             plan.append((fid, name, url, url_key, "", changed))
@@ -265,10 +276,10 @@ def main():
                 except Exception as e:
                     print(f"[{fid}] 前回の画像を持ってこられなかったので Dropbox から取り直します: {e}")
                     shutil.rmtree(out, ignore_errors=True)
-                    n = build_from_dropbox(fid, url, out)
+                    n = build_from_dropbox(fid, url, out, sides[fid])
             else:
-                n = build_from_dropbox(fid, url, out)
-                print(f"[{fid}] {name}: Dropbox から {n} 枚")
+                n = build_from_dropbox(fid, url, out, sides[fid])
+                print(f"[{fid}] {name}: Dropbox から {n} 枚（長辺 {sides[fid]}px 以下）")
             counts[fid] = n
             state[fid] = {"count": n, "url": url_key, "sig": sig}
         except Exception as e:
