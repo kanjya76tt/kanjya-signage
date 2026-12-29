@@ -52,6 +52,15 @@ def clean_link(url: str, dl=None) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
+def split_sub(url: str):
+    """「親フォルダのリンク#01」の形なら (親リンク, "01") を返す。# が無ければ (url, "")。"""
+    url = url.strip()
+    if "#" in url:
+        base, sub = url.split("#", 1)
+        return base.strip(), sub.strip()
+    return url, ""
+
+
 def natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
@@ -124,6 +133,80 @@ def list_signature(token: str, url: str) -> str:
         f"{e['name']}|{e.get('size', '')}|{e.get('content_hash', e.get('rev', ''))}"
         for e in entries if e.get(".tag") == "file" and is_image(e["name"]))
     return sha("\n".join(rows))
+
+
+def _list_all(token: str, url: str, path: str):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    body = {"path": path, "shared_link": {"url": clean_link(url)}, "limit": 2000}
+    r = requests.post("https://api.dropboxapi.com/2/files/list_folder", headers=headers, json=body, timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"一覧を取れませんでした（{r.status_code}）: {r.text[:200]}")
+    data = r.json()
+    entries = list(data.get("entries", []))
+    while data.get("has_more"):
+        r = requests.post("https://api.dropboxapi.com/2/files/list_folder/continue", headers=headers,
+                          json={"cursor": data["cursor"]}, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        entries += data.get("entries", [])
+    return entries
+
+
+_parent_cache = {}
+
+
+def find_subfolder(token: str, parent_url: str, sub: str) -> str:
+    """親フォルダの中から、名前が「番号_」で始まるフォルダを探して "/フォルダ名" を返す（01 と 1 は同じ扱い）。"""
+    key = clean_link(parent_url)
+    if key not in _parent_cache:
+        _parent_cache[key] = [e for e in _list_all(token, parent_url, "") if e.get(".tag") == "folder"]
+    want = sub.lstrip("0") or "0"
+    hits = []
+    for e in _parent_cache[key]:
+        m = re.match(r"(\d+)", e["name"])
+        if m and (m.group(1).lstrip("0") or "0") == want:
+            hits.append(e["name"])
+        elif e["name"] == sub:
+            hits.append(e["name"])
+    if not hits:
+        raise SubfolderMissing(f"親フォルダの中に「{sub}_…」のフォルダが見つかりません")
+    if len(hits) > 1:
+        raise RuntimeError(f"「{sub}」で始まるフォルダが複数あります: {hits}")
+    return "/" + hits[0]
+
+
+class SubfolderMissing(RuntimeError):
+    pass
+
+
+def sub_signature(token: str, parent_url: str, sub: str):
+    try:
+        path = find_subfolder(token, parent_url, sub)
+    except SubfolderMissing as e:
+        print(f"[{sub}] {e}（0 枚として扱います）")
+        return sha("missing:" + sub), "", []
+    entries = _list_all(token, parent_url, path)
+    files = [e for e in entries if e.get(".tag") == "file" and is_image(e["name"])]
+    rows = sorted(f"{e['name']}|{e.get('size', '')}|{e.get('content_hash', e.get('rev', ''))}" for e in files)
+    return sha(path + "\n" + "\n".join(rows)), path, sorted((e["name"] for e in files), key=natural_key)
+
+
+def build_from_subfolder(token: str, fid: str, parent_url: str, path: str, names, out: Path, max_side: int) -> int:
+    """親フォルダの共有リンク経由で、サブフォルダの画像を1枚ずつダウンロードする。"""
+    out.mkdir(parents=True)
+    n = 0
+    for name in names:
+        arg = json.dumps({"url": clean_link(parent_url), "path": f"{path}/{name}"}, ensure_ascii=True)
+        r = requests.post("https://content.dropboxapi.com/2/sharing/get_shared_link_file",
+                          headers={"Authorization": f"Bearer {token}", "Dropbox-API-Arg": arg}, timeout=300)
+        if r.status_code != 200:
+            raise RuntimeError(f"{name} をダウンロードできませんでした（{r.status_code}）: {r.text[:200]}")
+        try:
+            convert(r.content, out / f"{n + 1:03d}.jpg", max_side)
+            n += 1
+        except Exception as e:
+            print(f"[{fid}] 読めない画像を飛ばしました: {name} ({e})")
+    return n
 
 
 # ---------------------------------------------------------------- 画像を作る
@@ -222,23 +305,31 @@ def main():
     # ---- どのフォルダが変わったか調べる
     plan = []   # (fid, name, url, url_key, sig, changed)
     sides = {str(e["id"]).strip(): max_side_of(e) for e in folders}
+    subinfo = {}   # fid -> (親リンク, サブフォルダのパス, 画像の名前一覧)
     any_change = force or sorted(prev_folders) != sorted(str(e["id"]).strip() for e in folders)
     for entry in folders:
         fid = str(entry["id"]).strip()
-        url = str(entry.get("url", "")).strip()
+        raw_url = str(entry.get("url", "")).strip()
+        url, sub = split_sub(raw_url)
         name = entry.get("name", "")
         old = prev_folders.get(fid, {})
         side = max_side_of(entry)
-        url_key = sha(clean_link(url) + ("" if side == MAX_SIDE else f"#max{side}")) if url else ""
+        url_key = sha(clean_link(url) + (f"#sub{sub}" if sub else "") + ("" if side == MAX_SIDE else f"#max{side}")) if url else ""
         if not url:
             changed = old.get("count", 0) != 0 or old.get("url") != ""
             plan.append((fid, name, url, url_key, "", changed))
             any_change |= changed
             continue
         sig = ""
+        if sub and not token:
+            raise RuntimeError(f"[{fid}] 親フォルダ＋番号（#{sub}）の指定は、Dropbox の鍵（Secrets）が必要です")
         if token:
             try:
-                sig = list_signature(token, url)
+                if sub:
+                    sig, spath, snames = sub_signature(token, url, sub)
+                    subinfo[fid] = (url, spath, snames)
+                else:
+                    sig = list_signature(token, url)
             except Exception as e:
                 # 一覧が取れない（リンクが消えた等）→ 公開中の画像をそのまま残す
                 print(f"[{fid}] {e}")
@@ -261,6 +352,13 @@ def main():
         shutil.rmtree(SITE)
     SITE.mkdir()
     counts, state, errors = {}, {}, []
+
+    def build_any(fid, url, out):
+        if fid in subinfo:
+            purl, spath, snames = subinfo[fid]
+            return build_from_subfolder(token, fid, purl, spath, snames, out, sides[fid])
+        return build_from_dropbox(fid, url, out, sides[fid])
+
     for fid, name, url, url_key, sig, changed in plan:
         out = SITE / fid
         old = prev_folders.get(fid, {})
@@ -276,9 +374,9 @@ def main():
                 except Exception as e:
                     print(f"[{fid}] 前回の画像を持ってこられなかったので Dropbox から取り直します: {e}")
                     shutil.rmtree(out, ignore_errors=True)
-                    n = build_from_dropbox(fid, url, out, sides[fid])
+                    n = build_any(fid, url, out)
             else:
-                n = build_from_dropbox(fid, url, out, sides[fid])
+                n = build_any(fid, url, out)
                 print(f"[{fid}] {name}: Dropbox から {n} 枚（長辺 {sides[fid]}px 以下）")
             counts[fid] = n
             state[fid] = {"count": n, "url": url_key, "sig": sig}
