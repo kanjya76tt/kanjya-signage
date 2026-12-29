@@ -155,23 +155,36 @@ def _list_all(token: str, url: str, path: str):
 _parent_cache = {}
 
 
+def _name_parts(name: str):
+    m = re.match(r"^(\D*?)(\d+)(\D*)$", name.strip())
+    if not m:
+        return None
+    return m.group(1).strip(), int(m.group(2)), m.group(3).strip()
+
+
 def find_subfolder(token: str, parent_url: str, sub: str) -> str:
-    """親フォルダの中から、名前が「番号_」で始まるフォルダを探して "/フォルダ名" を返す（01 と 1 は同じ扱い）。"""
+    """親フォルダの中からフォルダを探して "/フォルダ名" を返す。
+    ・「#サイネージ01」→ 名前が「サイネージ01」のフォルダ（「サイネージ1」も同じ扱い）
+    ・「#01」（数字だけ）→ 名前が「01_」で始まるフォルダ"""
     key = clean_link(parent_url)
     if key not in _parent_cache:
         _parent_cache[key] = [e for e in _list_all(token, parent_url, "") if e.get(".tag") == "folder"]
-    want = sub.lstrip("0") or "0"
-    hits = []
-    for e in _parent_cache[key]:
-        m = re.match(r"(\d+)", e["name"])
-        if m and (m.group(1).lstrip("0") or "0") == want:
-            hits.append(e["name"])
-        elif e["name"] == sub:
-            hits.append(e["name"])
+    folders = [e["name"] for e in _parent_cache[key]]
+    hits = [n for n in folders if n == sub]
     if not hits:
-        raise SubfolderMissing(f"親フォルダの中に「{sub}_…」のフォルダが見つかりません")
+        want = _name_parts(sub)
+        if want and want[0] == "" and want[2] == "":
+            # 数字だけ：先頭の数字で比べる
+            for n in folders:
+                m = re.match(r"(\d+)", n)
+                if m and int(m.group(1)) == want[1]:
+                    hits.append(n)
+        elif want:
+            hits = [n for n in folders if _name_parts(n) == want]
+    if not hits:
+        raise SubfolderMissing(f"親フォルダの中に「{sub}」のフォルダが見つかりません")
     if len(hits) > 1:
-        raise RuntimeError(f"「{sub}」で始まるフォルダが複数あります: {hits}")
+        raise RuntimeError(f"「{sub}」に当てはまるフォルダが複数あります: {hits}")
     return "/" + hits[0]
 
 
